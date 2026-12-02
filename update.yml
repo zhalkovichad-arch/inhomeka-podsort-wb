@@ -1,0 +1,48 @@
+name: Обновить подсорт
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '43 2 * * *'    # 05:43 по Москве
+    - cron: '43 11 * * *'   # 14:43 по Москве
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: podsort
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CREDENTIALS: ${{ secrets.CREDENTIALS }}
+      DASH_PASSWORD: ${{ secrets.DASH_PASSWORD }}
+      MS_KEY_VAR: ${{ vars.MS_KEY_VAR }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install -q cryptography
+      - name: Проверить секреты
+        run: |
+          test -n "$CREDENTIALS" || { echo "Нет секрета CREDENTIALS"; exit 1; }
+          test -n "$DASH_PASSWORD" || { echo "Нет секрета DASH_PASSWORD"; exit 1; }
+      # Сообщения скриптов идут в лог (ключи туда не печатаются).
+      - name: Выгрузить WB и Томилино
+        working-directory: scripts
+        run: python fetch.py --out ../data.json
+      - name: Собрать страницу
+        working-directory: scripts
+        run: |
+          python encrypt.py ../data.json ../web/template.html ../site/index.html > /dev/null
+          touch ../site/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: site }
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: { name: github-pages, url: '${{ steps.d.outputs.page_url }}' }
+    steps:
+      - id: d
+        uses: actions/deploy-pages@v4
