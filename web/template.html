@@ -111,6 +111,16 @@ summary{cursor:pointer;font-weight:500;min-height:44px;display:flex;align-items:
     <div id="whl"></div>
     <p class="small">Выбор запоминается в этом браузере. Новые склады, которые появятся в отчёте WB, включаются сами.</p>
   </details>
+  <details class="whp" id="sp" style="display:none">
+    <summary>Поставки в пути, учитываются в запасе: <b id="spn" style="margin-left:6px"></b></summary>
+    <div class="whb">
+      <button class="btn ghost" data-s="def">Все, кроме «Не запланирована»</button>
+      <button class="btn ghost" data-s="all">Все</button>
+      <button class="btn ghost" data-s="none">Не учитывать</button>
+    </div>
+    <div id="spl"></div>
+    <p class="small">Не принятые поставки FBW из кабинета WB. У «Идёт приёмка» считается только ещё не принятое. Черновики «Не запланирована» по умолчанию не учитываются — включите нужные галочкой. Выбор запоминается в этом браузере.</p>
+  </details>
 </div></header>
 
 <section class="band hero"><div class="wrap">
@@ -189,7 +199,10 @@ const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=n=>Number.isFinite(n)?Math.round(n).toLocaleString('ru-RU'):'—';
 const f1=n=>Number.isFinite(n)?(n<10?n.toFixed(1).replace('.',','):Math.round(n).toLocaleString('ru-RU')):'—';
-const ids=['days','speed','mult','minq','defd','win','up','dn','mino','ret','cap','res'];let off=new Set();try{off=new Set(JSON.parse(localStorage.getItem('inh-wh-off')||'[]'))}catch(e){}let hasTm=false;
+const ids=['days','speed','mult','minq','defd','win','up','dn','mino','ret','cap','res'];let off=new Set();try{off=new Set(JSON.parse(localStorage.getItem('inh-wh-off')||'[]'))}catch(e){}
+let supCh={};try{supCh=JSON.parse(localStorage.getItem('inh-sup')||'{}')}catch(e){}
+const SUPST={1:'Не запланирована',2:'Запланирована',3:'Отгрузка разрешена',4:'Идёт приёмка',6:'Отгружена на воротах'};
+const supOn=s=>supCh[s.id]!==undefined?supCh[s.id]:s.st!==1;let hasTm=false;
 let snap=null,rows=[],plan=[],sortK='cover',sortD=1,dl=null,lim=300;
 
 try{const s=JSON.parse(localStorage.getItem('inh-podsort')||'{}');ids.forEach(k=>{if(s[k]!==undefined){$(k).type==='checkbox'?$(k).checked=s[k]:$(k).value=s[k]}})}catch(e){}
@@ -201,11 +214,13 @@ function calc(){
   const p=P();if(!snap)return;
   hasTm=snap.items.some(it=>it.tm!==undefined&&it.tm!==null);
   const W=snap.whs||null,on=W?W.map(n=>!off.has(n)):null;
+  const SU=snap.sups||[],son=SU.map(supOn);
   rows=snap.items.map(it=>{
     const o=it.o||[],v7=avg(o,7),v14=avg(o,14),v30=avg(o,30);
     const v={w:.5*v7+.3*v14+.2*v30,'7':v7,'14':v14,'30':v30}[p.speed];
     const wb=W&&it.w?it.w.reduce((a,[i,q])=>a+(on[i]?q:0),0):(it.sa??it.st??0);
-    const stock=wb+(p.ret?Math.round((it.fc||0)*.8):0);
+    const pq=(it.pl||[]).reduce((a,[i,q])=>a+(son[i]?q:0),0);
+    const stock=wb+pq+(p.ret?Math.round((it.fc||0)*.8):0);
     const cover=v>0?stock/v:(stock>0?Infinity:NaN);
     const rec=o.slice(-p.win),base=o.slice(-(p.win+14),-p.win);
     const rA=rec.reduce((a,b)=>a+b,0)/p.win,bA=base.reduce((a,b)=>a+b,0)/Math.max(1,base.length);
@@ -224,7 +239,7 @@ function calc(){
     else if(need>0&&avail===0)sig.push(['def','на Томилино 0']);
     else if(short>0)sig.push(['tm',`Томилино: не хватает ${fmt(short)}`]);
     const ext=hasTm&&!!it.tmMiss;
-    return{...it,st:wb,v,v7,v30,stock,cover,rA,bA,sig,jump,need,tm,avail,ship,short,ext};
+    return{...it,st:wb,pq,v,v7,v30,stock,cover,rA,bA,sig,jump,need,tm,avail,ship,short,ext};
   });
 }
 
@@ -232,6 +247,7 @@ function kpis(){
   const p=P(),st=rows.reduce((a,r)=>a+(r.st||0),0),v=rows.reduce((a,r)=>a+r.v,0);
   const def=rows.filter(r=>!r.ext&&r.sig.some(s=>s[0]==='def'||s[0]==='oos')).length,j=rows.filter(r=>r.jump&&!r.ext).length;
   const k=[['Остаток на WB, шт',fmt(st),''],['Заказов в день',f1(v),''],['Дней запаса в среднем',v?f1(st/v):'—',''],[`Позиций с запасом < ${p.defd} дн.`,fmt(def),def?'bad':''],['Скачков продаж',fmt(j),j?'warn':''],['Позиций в работе',fmt(rows.length),'']];
+  if(snap.sups)k.splice(1,0,['Едет в поставках, шт',fmt(rows.reduce((a,r)=>a+r.pq,0)),'']);
   if(hasTm)k.splice(1,0,['Свободно на Томилино, шт',fmt(rows.reduce((a,r)=>a+(r.tm||0),0)),'']);
   $('kpis').innerHTML=k.map(x=>`<div class="kpi ${x[2]}"><b>${x[1]}</b><span>${esc(x[0])}</span></div>`).join('');
 }
@@ -265,14 +281,14 @@ function table(){
   if(f==='jump')list=list.filter(r=>r.jump);
   if(f==='oos')list=list.filter(r=>!r.st);
   if(f==='ext')list=list.filter(r=>r.ext);
-  const key={a:r=>r.a+r.s,st:r=>r.st,v:r=>r.v,v7:r=>r.v7,cover:r=>Number.isFinite(r.cover)?r.cover:(r.cover===Infinity?1e9:-1),need:r=>r.ship,tm:r=>r.tm}[sortK];
+  const key={a:r=>r.a+r.s,st:r=>r.st,v:r=>r.v,v7:r=>r.v7,cover:r=>Number.isFinite(r.cover)?r.cover:(r.cover===Infinity?1e9:-1),need:r=>r.ship,tm:r=>r.tm,pq:r=>r.pq}[sortK];
   list.sort((x,y)=>{const a=key(x),b=key(y);return (a>b?1:a<b?-1:0)*sortD});
-  const H=[['a','Товар'],['st','Остаток WB','r'],['','В пути к клиентам','r'],['v7','Заказов/день 7 дн.','r'],['v','Скорость в расчёте','r'],['','30 дней'],['cover','Дней запаса','r'],['','Против цели'],...(hasTm?[['tm','Томилино своб.','r']]:[]),['need',`Подсорт на ${p.days} дн.`,'r'],['','Сигнал']];
+  const H=[['a','Товар'],['st','Остаток WB','r'],['','В пути к клиентам','r'],...(snap.sups?[['pq','В поставках','r']]:[]),['v7','Заказов/день 7 дн.','r'],['v','Скорость в расчёте','r'],['','30 дней'],['cover','Дней запаса','r'],['','Против цели'],...(hasTm?[['tm','Томилино своб.','r']]:[]),['need',`Подсорт на ${p.days} дн.`,'r'],['','Сигнал']];
   const tot=list.length;list=list.slice(0,lim);
   $('more').style.display=tot>lim?'':'none';$('more').textContent=`Показать ещё (${fmt(tot-lim)} из ${fmt(tot)})`;
   $('tab').innerHTML=`<thead><tr>${H.map(h=>`<th class="${h[2]||''}" data-k="${h[0]}">${esc(h[1])}${h[0]===sortK?(sortD>0?' ↑':' ↓'):''}</th>`).join('')}</tr></thead><tbody>`+
-    (list.length?list.map(r=>`<tr><td>${name(r)}</td><td class="r">${fmt(r.st)}</td><td class="r">${fmt(r.tc)}</td><td class="r">${f1(r.v7)}</td><td class="r">${f1(r.v)}</td><td>${spark(r.o)}</td><td class="r">${r.cover===Infinity?'∞':f1(r.cover)}</td><td>${ruler(r.cover,p.days)}</td>${hasTm?`<td class="r">${fmt(r.tm)}</td>`:''}<td class="r"><b>${r.ship?fmt(r.ship):''}</b>${r.short>0?`<div class="small">из ${fmt(r.need)}</div>`:''}</td><td>${tags(r.sig)}</td></tr>`).join('')
-    :`<tr><td colspan="11" class="empty">Ничего не нашлось</td></tr>`)+'</tbody>';
+    (list.length?list.map(r=>`<tr><td>${name(r)}</td><td class="r">${fmt(r.st)}</td><td class="r">${fmt(r.tc)}</td>${snap.sups?`<td class="r">${r.pq?fmt(r.pq):''}</td>`:''}<td class="r">${f1(r.v7)}</td><td class="r">${f1(r.v)}</td><td>${spark(r.o)}</td><td class="r">${r.cover===Infinity?'∞':f1(r.cover)}</td><td>${ruler(r.cover,p.days)}</td>${hasTm?`<td class="r">${fmt(r.tm)}</td>`:''}<td class="r"><b>${r.ship?fmt(r.ship):''}</b>${r.short>0?`<div class="small">из ${fmt(r.need)}</div>`:''}</td><td>${tags(r.sig)}</td></tr>`).join('')
+    :`<tr><td colspan="12" class="empty">Ничего не нашлось</td></tr>`)+'</tbody>';
 }
 
 function signals(){
@@ -293,12 +309,12 @@ function buildPlan(){
 }
 function drawPlan(){
   const p=P(),tot=plan.reduce((a,r)=>a+(+r.q||0),0);
-  $('ptab').innerHTML=`<thead><tr><th>Товар</th><th class="r">Остаток WB</th><th class="r">Скорость/день</th><th class="r">Дней запаса</th><th class="r">Нужно на ${p.days} дн.</th>${hasTm?'<th class="r">Томилино своб.</th>':''}<th class="r">К отгрузке, шт</th>${hasTm?'<th class="r">Не хватает</th>':''}<th>Сигнал</th></tr></thead><tbody>`+
-   (plan.length?plan.map((r,i)=>`<tr><td>${name(r)}</td><td class="r">${fmt(r.st)}</td><td class="r">${f1(r.v)}</td><td class="r">${f1(r.cover)}</td><td class="r">${fmt(r.need)}</td>${hasTm?`<td class="r">${fmt(r.tm)}</td>`:''}<td class="r"><input class="qty" type="number" min="0" data-i="${i}" value="${r.q}" aria-label="Количество"></td>${hasTm?`<td class="r" data-s="${i}">${r.need-r.q>0?fmt(r.need-r.q):''}</td>`:''}<td>${tags(r.sig)}</td></tr>`).join('')+
-   `<tr><td><b>Итого</b></td><td></td><td></td><td></td><td class="r"><b>${fmt(plan.reduce((a,r)=>a+r.need,0))}</b></td>${hasTm?'<td></td>':''}<td class="r"><b id="ptot">${fmt(tot)}</b></td>${hasTm?'<td></td>':''}<td></td></tr>`
-   :`<tr><td colspan="9" class="empty">Запаса хватает — подсорт не нужен.</td></tr>`)+'</tbody>';
+  $('ptab').innerHTML=`<thead><tr><th>Товар</th><th class="r">Остаток WB</th>${snap.sups?'<th class="r">В поставках</th>':''}<th class="r">Скорость/день</th><th class="r">Дней запаса</th><th class="r">Нужно на ${p.days} дн.</th>${hasTm?'<th class="r">Томилино своб.</th>':''}<th class="r">К отгрузке, шт</th>${hasTm?'<th class="r">Не хватает</th>':''}<th>Сигнал</th></tr></thead><tbody>`+
+   (plan.length?plan.map((r,i)=>`<tr><td>${name(r)}</td><td class="r">${fmt(r.st)}</td>${snap.sups?`<td class="r">${r.pq?fmt(r.pq):''}</td>`:''}<td class="r">${f1(r.v)}</td><td class="r">${f1(r.cover)}</td><td class="r">${fmt(r.need)}</td>${hasTm?`<td class="r">${fmt(r.tm)}</td>`:''}<td class="r"><input class="qty" type="number" min="0" data-i="${i}" value="${r.q}" aria-label="Количество"></td>${hasTm?`<td class="r" data-s="${i}">${r.need-r.q>0?fmt(r.need-r.q):''}</td>`:''}<td>${tags(r.sig)}</td></tr>`).join('')+
+   `<tr><td><b>Итого</b></td><td></td>${snap.sups?'<td></td>':''}<td></td><td></td><td class="r"><b>${fmt(plan.reduce((a,r)=>a+r.need,0))}</b></td>${hasTm?'<td></td>':''}<td class="r"><b id="ptot">${fmt(tot)}</b></td>${hasTm?'<td></td>':''}<td></td></tr>`
+   :`<tr><td colspan="10" class="empty">Запаса хватает — подсорт не нужен.</td></tr>`)+'</tbody>';
 }
-function out(){const p=P();return plan.filter(r=>+r.q>0).map(r=>({'Артикул продавца':r.a,'Размер':r.s==='0'?'':r.s,'Баркод':r.b,'Артикул WB':r.n,'Предмет':r.sub,'Остаток WB, шт':r.st,'Скорость, шт/день':+r.v.toFixed(2),'Дней запаса':Number.isFinite(r.cover)?+r.cover.toFixed(1):'',[`Нужно на ${p.days} дн., шт`]:r.need,...(hasTm?{'Томилино свободно, шт':r.tm}:{}),'К отгрузке, шт':+r.q,...(hasTm?{'Не хватает, шт':Math.max(0,r.need-r.q)}:{}),'Сигнал':r.sig.map(s=>s[1]).join('; ')}))}
+function out(){const p=P();return plan.filter(r=>+r.q>0).map(r=>({'Артикул продавца':r.a,'Размер':r.s==='0'?'':r.s,'Баркод':r.b,'Артикул WB':r.n,'Предмет':r.sub,'Остаток WB, шт':r.st,...(snap.sups?{'В поставках, шт':r.pq}:{}),'Скорость, шт/день':+r.v.toFixed(2),'Дней запаса':Number.isFinite(r.cover)?+r.cover.toFixed(1):'',[`Нужно на ${p.days} дн., шт`]:r.need,...(hasTm?{'Томилино свободно, шт':r.tm}:{}),'К отгрузке, шт':+r.q,...(hasTm?{'Не хватает, шт':Math.max(0,r.need-r.q)}:{}),'Сигнал':r.sig.map(s=>s[1]).join('; ')}))}
 function toast(t){$('toast').textContent=t;$('toast').classList.add('on');setTimeout(()=>$('toast').classList.remove('on'),2200)}
 
 function whPanel(){
@@ -312,9 +328,23 @@ function whPanel(){
   const n=idx.filter(i=>!off.has(W[i])),sum=n.reduce((a,i)=>a+tot[i],0);
   $('whn').textContent=`${n.length} из ${idx.length} · ${fmt(sum)} шт`;
 }
+function supPanel(){
+  const SU=snap&&snap.sups;if(!SU||!SU.length){$('sp').style.display='none';return}
+  $('sp').style.display='';
+  const st=[...new Set(SU.map(s=>s.st))].sort((a,b)=>(a===1)-(b===1)||a-b);
+  const d=x=>x?new Date(x).toLocaleDateString('ru-RU',{day:'numeric',month:'short'}):'без даты';
+  const box=s=>`<label><input type="checkbox" data-id="${esc(s.id)}" ${supOn(s)?'checked':''}><span>№${esc(s.id)} · ${esc(d(s.date||''))}${s.wh?' · '+esc(s.wh):''}</span><em>${fmt(s.qty)} шт</em></label>`;
+  $('spl').innerHTML=st.map(k=>{const l=SU.filter(s=>s.st===k).sort((a,b)=>(a.date||a.created).localeCompare(b.date||b.created));
+    return `<div class="whg">${esc(SUPST[k]||k)} · ${l.length}</div><div class="whc">${l.map(box).join('')}</div>`}).join('');
+  const on=SU.filter(supOn);$('spn').textContent=`${on.length} из ${SU.length} · ${fmt(on.reduce((a,s)=>a+s.qty,0))} шт`;
+}
+function saveSup(){try{localStorage.setItem('inh-sup',JSON.stringify(supCh))}catch(e){}supPanel();all()}
+$('spl').addEventListener('change',e=>{const id=e.target.dataset.id;if(id===undefined)return;const s=snap.sups.find(x=>String(x.id)===id);if(s){supCh[s.id]=e.target.checked;saveSup()}});
+document.querySelector('#sp .whb').addEventListener('click',e=>{const m=e.target.dataset.s;if(!m||!snap)return;supCh={};
+  if(m!=='def')for(const s of snap.sups)supCh[s.id]=m==='all';saveSup()});
 function saveOff(){try{localStorage.setItem('inh-wh-off',JSON.stringify([...off]))}catch(e){}whPanel();all()}
 $('whl').addEventListener('change',e=>{const n=e.target.dataset.n;if(n===undefined)return;e.target.checked?off.delete(n):off.add(n);saveOff()});
-document.querySelector('.whb').addEventListener('click',e=>{const m=e.target.dataset.w;if(!m||!snap)return;const W=snap.whs||[];
+document.querySelector('#whp .whb').addEventListener('click',e=>{const m=e.target.dataset.w;if(!m||!snap)return;const W=snap.whs||[];
   off=new Set(m==='all'?[]:m==='none'?W:W.filter(n=>m==='rf'?!n.startsWith('Склад WB РФ'):n.startsWith('Склад WB РФ')));saveOff()});
 function all(){calc();kpis();hero();signals();table();if($('plan').style.display==='block')buildPlan()}
 
@@ -342,7 +372,7 @@ $('xlsx').onclick=async()=>{
 };
 
 function load(s){
-  snap=s;whPanel();$('demo').style.display=s.demo?'block':'none';
+  snap=s;whPanel();supPanel();$('demo').style.display=s.demo?'block':'none';
   const d=s.updatedAt?new Date(s.updatedAt):null;
   $('meta').textContent=`Кабинет ${s.cabinet||'INHOMEKA'} · обновлено ${d?d.toLocaleString('ru-RU',{day:'numeric',month:'long',hour:'2-digit',minute:'2-digit'}):'—'} · заказы за ${s.dates?.length||30} дн. по ${s.dates?new Date(s.dates[s.dates.length-1]).toLocaleDateString('ru-RU'):''}`;
   all();
