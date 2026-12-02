@@ -1,0 +1,4 @@
+data.json
+site/
+__pycache__/
+credentials.env
