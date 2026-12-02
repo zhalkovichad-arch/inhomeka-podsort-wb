@@ -76,7 +76,8 @@ def http(method, url, key, body=None, tries=6):
                 return json.loads(raw) if raw else None
         except urllib.error.HTTPError as e:
             if e.code == 429 or e.code >= 500:
-                wait = 65 if e.code == 429 else 20
+                hdr = e.headers.get("X-Ratelimit-Retry") or e.headers.get("Retry-After")
+                wait = (int(float(hdr)) + 1 if hdr else 65) if e.code == 429 else 20
                 log(f"  {e.code} на {url.split('?')[0]} — жду {wait} с")
                 time.sleep(wait)
                 continue
@@ -211,6 +212,57 @@ def tomilino_stock(token, store_word):
     return by_bc, by_art, store["name"], known
 
 
+# ---------- поставки FBW, ещё не принятые ----------
+SUP = "https://supplies-api.wildberries.ru/api/v1"
+SUP_STATUS = {1: "Не запланирована", 2: "Запланирована", 3: "Отгрузка разрешена",
+              4: "Идёт приёмка", 6: "Отгружена на воротах"}
+
+
+def planned_supplies(key, days_back=120):
+    """Поставки в статусах 1,2,3,4,6 → список поставок и {баркод: [[№ поставки, шт], ...]}.
+    Для «Идёт приёмка» берётся только ещё не принятое (quantity − acceptedQuantity)."""
+    today = datetime.now(MSK).date()
+    body = {"dates": [{"from": (today - timedelta(days=days_back)).isoformat(), "till": today.isoformat(),
+                       "type": "createDate"}], "statusIDs": list(SUP_STATUS)}
+    rows, off = [], 0
+    while True:
+        page = http("POST", f"{SUP}/supplies?limit=1000&offset={off}", key, body) or []
+        rows += page
+        if len(page) < 1000:
+            break
+        off += 1000; time.sleep(2)
+    # черновики («Не запланирована») — только созданные за последние 30 дней
+    draft_from = (today - timedelta(days=30)).isoformat()
+    rows = [s for s in rows if s.get("statusID") != 1 or (s.get("createDate") or "")[:10] >= draft_from]
+    sups, by_bc = [], {}
+    for s in rows:
+        sid, pre = (s["supplyID"], False) if s.get("supplyID") else (s.get("preorderID"), True)
+        if not sid:
+            continue
+        q = "isPreorderID=true&" if pre else ""
+        wh = ""
+        try:
+            if s.get("statusID") != 1:
+                det = http("GET", f"{SUP}/supplies/{sid}?{q}".rstrip("?&"), key) or {}
+                wh = det.get("warehouseName") or ""
+                time.sleep(2.1)
+            gs = http("GET", f"{SUP}/supplies/{sid}/goods?{q}limit=1000", key) or []
+            time.sleep(2.1)
+        except Exception as e:
+            log(f"  поставка {sid}: {e}"); continue
+        idx, total = len(sups), 0
+        for g in gs:
+            left = int(g.get("quantity") or 0)
+            if s.get("statusID") == 4:
+                left -= int(g.get("acceptedQuantity") or 0)
+            bc = str(g.get("barcode") or "").strip()
+            if left > 0 and bc:
+                by_bc.setdefault(bc, []).append([idx, left]); total += left
+        sups.append({"id": sid, "pre": pre, "st": s.get("statusID"), "date": (s.get("supplyDate") or "")[:10],
+                     "created": (s.get("createDate") or "")[:10], "wh": wh, "qty": total})
+    return sups, by_bc
+
+
 # ---------- заказы ----------
 def fetch_orders(key, date_from):
     seen, rows, cursor = set(), [], date_from
@@ -255,6 +307,14 @@ def main():
         log(f"  отчёт об остатках не вышел ({e}); беру statistics/stocks")
         stock = stocks_via_statistics(key); src = "statistics_stocks"
 
+    log("Поставки в пути…")
+    try:
+        sups, plan_bc = planned_supplies(key)
+        log(f"  не принятых поставок: {len(sups)}")
+    except Exception as e:
+        sups, plan_bc = None, {}
+        log(f"  поставки не получилось: {e}")
+
     log("Заказы…")
     orders = fetch_orders(key, dates[0])
 
@@ -280,6 +340,10 @@ def main():
                 it["f"] += 1
             else:
                 it["o"][idx[d]] += 1
+
+    for bc, lst in plan_bc.items():
+        if bc in items:
+            items[bc]["pl"] = lst
 
     # Томилино из МойСклада
     tm_src = None
@@ -316,7 +380,7 @@ def main():
     for v in rows:
         v["w"] = [[wi[n], q] for n, q in (v.get("w") or {}).items()]
     snap = {
-        "whs": whs,
+        "whs": whs, "sups": sups,
         "cabinet": "INHOMEKA", "updatedAt": datetime.now(MSK).isoformat(timespec="minutes"),
         "stockSource": src, "tomilino": tm_src, "dates": dates, "demo": False, "items": rows,
     }
