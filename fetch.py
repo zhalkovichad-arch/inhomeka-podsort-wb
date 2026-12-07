@@ -76,7 +76,8 @@ def http(method, url, key, body=None, tries=6):
                 return json.loads(raw) if raw else None
         except urllib.error.HTTPError as e:
             if e.code == 429 or e.code >= 500:
-                wait = 65 if e.code == 429 else 20
+                hdr = e.headers.get("X-Ratelimit-Retry") or e.headers.get("Retry-After")
+                wait = (int(float(hdr)) + 1 if hdr else 65) if e.code == 429 else 20
                 log(f"  {e.code} на {url.split('?')[0]} — жду {wait} с")
                 time.sleep(wait)
                 continue
@@ -204,11 +205,62 @@ def tomilino_stock(token, store_word):
         eid = r["meta"]["href"].split("?")[0].rstrip("/").split("/")[-1]
         free = max(0, int((r.get("stock") or 0) - (r.get("reserve") or 0)))
         for bc in bc_of.get(eid, []):
-            by_bc[bc] = by_bc.get(bc, 0) + free
+            by_bc[bc] = (eid, free)
         art = (r.get("article") or "").strip().lower()
         if art:
             by_art[art] = by_art.get(art, 0) + free
     return by_bc, by_art, store["name"], known
+
+
+# ---------- поставки FBW, ещё не принятые ----------
+SUP = "https://supplies-api.wildberries.ru/api/v1"
+SUP_STATUS = {1: "Не запланирована", 2: "Запланирована", 3: "Отгрузка разрешена",
+              4: "Идёт приёмка", 6: "Отгружена на воротах"}
+
+
+def planned_supplies(key, days_back=120):
+    """Поставки в статусах 1,2,3,4,6 → список поставок и {баркод: [[№ поставки, шт], ...]}.
+    Для «Идёт приёмка» берётся только ещё не принятое (quantity − acceptedQuantity)."""
+    today = datetime.now(MSK).date()
+    body = {"dates": [{"from": (today - timedelta(days=days_back)).isoformat(), "till": today.isoformat(),
+                       "type": "createDate"}], "statusIDs": list(SUP_STATUS)}
+    rows, off = [], 0
+    while True:
+        page = http("POST", f"{SUP}/supplies?limit=1000&offset={off}", key, body) or []
+        rows += page
+        if len(page) < 1000:
+            break
+        off += 1000; time.sleep(2)
+    # черновики («Не запланирована») — только созданные за последние 30 дней
+    draft_from = (today - timedelta(days=30)).isoformat()
+    rows = [s for s in rows if s.get("statusID") != 1 or (s.get("createDate") or "")[:10] >= draft_from]
+    sups, by_bc = [], {}
+    for s in rows:
+        sid, pre = (s["supplyID"], False) if s.get("supplyID") else (s.get("preorderID"), True)
+        if not sid:
+            continue
+        q = "isPreorderID=true&" if pre else ""
+        wh = ""
+        try:
+            if s.get("statusID") != 1:
+                det = http("GET", f"{SUP}/supplies/{sid}?{q}".rstrip("?&"), key) or {}
+                wh = det.get("warehouseName") or ""
+                time.sleep(2.1)
+            gs = http("GET", f"{SUP}/supplies/{sid}/goods?{q}limit=1000", key) or []
+            time.sleep(2.1)
+        except Exception as e:
+            log(f"  поставка {sid}: {e}"); continue
+        idx, total = len(sups), 0
+        for g in gs:
+            left = int(g.get("quantity") or 0)
+            if s.get("statusID") == 4:
+                left -= int(g.get("acceptedQuantity") or 0)
+            bc = str(g.get("barcode") or "").strip()
+            if left > 0 and bc:
+                by_bc.setdefault(bc, []).append([idx, left]); total += left
+        sups.append({"id": sid, "pre": pre, "st": s.get("statusID"), "date": (s.get("supplyDate") or "")[:10],
+                     "created": (s.get("createDate") or "")[:10], "wh": wh, "qty": total})
+    return sups, by_bc
 
 
 # ---------- заказы ----------
@@ -255,6 +307,14 @@ def main():
         log(f"  отчёт об остатках не вышел ({e}); беру statistics/stocks")
         stock = stocks_via_statistics(key); src = "statistics_stocks"
 
+    log("Поставки в пути…")
+    try:
+        sups, plan_bc = planned_supplies(key)
+        log(f"  не принятых поставок: {len(sups)}")
+    except Exception as e:
+        sups, plan_bc = None, {}
+        log(f"  поставки не получилось: {e}")
+
     log("Заказы…")
     orders = fetch_orders(key, dates[0])
 
@@ -281,6 +341,38 @@ def main():
             else:
                 it["o"][idx[d]] += 1
 
+    # Склейка по товару (артикул WB + размер): у карточки бывает несколько баркодов,
+    # и WB пишет остаток на один, а заказы на другой.
+    groups = {}
+    for bc, v in items.items():
+        size = "" if str(v.get("s") or "") in ("", "0") else str(v["s"])
+        key = (v["n"], size) if v.get("n") else ("bc", bc)
+        groups.setdefault(key, []).append(v)
+    merged, bc2key = {}, {}
+    for key, vs in groups.items():
+        m = dict(vs[0]); m["bs"] = [v["b"] for v in vs]
+        if len(vs) > 1:
+            for f in ("st", "sa", "tc", "fc", "t", "f"):
+                m[f] = sum(v.get(f) or 0 for v in vs)
+            m["o"] = [sum(x) for x in zip(*(v["o"] for v in vs))]
+            w = {}
+            for v in vs:
+                for n, q in (v.get("w") or {}).items():
+                    w[n] = w.get(n, 0) + q
+            m["w"] = w
+            m["sub"] = next((v["sub"] for v in vs if v.get("sub")), "")
+            # основной баркод — где больше остатка, иначе где больше заказов
+            m["b"] = max(vs, key=lambda v: (v.get("sa") or v.get("st") or 0, sum(v["o"])))["b"]
+        for b in m["bs"]:
+            bc2key[b] = key
+        merged[key] = m
+    items = merged
+    log(f"  товаров после склейки баркодов: {len(items)}")
+
+    for bc, lst in plan_bc.items():
+        if bc in bc2key:
+            items[bc2key[bc]].setdefault("pl", []).extend(lst)
+
     # Томилино из МойСклада
     tm_src = None
     ms_var = a.ms_key_var or os.environ.get("MS_KEY_VAR") or next(
@@ -291,9 +383,10 @@ def main():
             by_bc, by_art, tm_src, known = tomilino_stock(env[ms_var], a.store)
             miss = 0
             for v in items.values():
-                if v["b"] in by_bc:
-                    v["tm"] = by_bc[v["b"]]
-                elif v["b"] in known:
+                ents = {by_bc[b][0]: by_bc[b][1] for b in v["bs"] if b in by_bc}
+                if ents:
+                    v["tm"] = sum(ents.values())
+                elif any(b in known for b in v["bs"]):
                     v["tm"] = 0
                 elif (v.get("s") in ("", "0", "A", None)) and v["a"].strip().lower() in by_art:
                     v["tm"] = by_art[v["a"].strip().lower()]; v["tmArt"] = 1
@@ -316,7 +409,7 @@ def main():
     for v in rows:
         v["w"] = [[wi[n], q] for n, q in (v.get("w") or {}).items()]
     snap = {
-        "whs": whs,
+        "whs": whs, "sups": sups,
         "cabinet": "INHOMEKA", "updatedAt": datetime.now(MSK).isoformat(timespec="minutes"),
         "stockSource": src, "tomilino": tm_src, "dates": dates, "demo": False, "items": rows,
     }
